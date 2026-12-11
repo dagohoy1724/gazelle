@@ -113,6 +113,6 @@ jobs:
         with:
           name: usgs-earthquakes-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ steps.scrape.outputs.output-file }}
-          retention-days: 7
+          retention-days: 1
           overwrite: true
           if-no-files-found: error
