@@ -51,15 +51,47 @@ jobs:
           path: usgs-scraper
           persist-credentials: false
 
+      - name: Cache uv and invisible-playwright assets
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/uv
+            ~/.cache/invisible-playwright
+          key: usgs-scraper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('usgs-scraper/pyproject.toml', 'usgs-scraper/uv.lock') }}
+          restore-keys: |
+            usgs-scraper-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Scrape USGS earthquakes
         id: scrape
-        uses: ./usgs-scraper
-        with:
-          feed: ${{ inputs.feed || '2.5_day' }}
-          format: ${{ inputs.format || 'json' }}
-          output: output/earthquakes.${{ inputs.format || 'json' }}
-          dom: "false"
-          detail: "false"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FEED: ${{ inputs.feed || '2.5_day' }}
+          FORMAT: ${{ inputs.format || 'json' }}
+        run: |
+          set -euo pipefail
+          output_file="output/earthquakes.${FORMAT}"
+
+          ./usgs-scraper/scripts/run.sh \
+            --feed "${FEED}" \
+            --format "${FORMAT}" \
+            --output "${output_file}" \
+            --no-dom \
+            --no-detail
+
+          count="$(TARGET_FILE="${output_file}" FORMAT="${FORMAT}" python3 -c '
+          import csv, json, os
+          path = os.environ["TARGET_FILE"]
+          fmt = os.environ["FORMAT"]
+          if fmt == "csv":
+              with open(path, newline="", encoding="utf-8") as fh:
+                  print(sum(1 for _ in csv.DictReader(fh)))
+          else:
+              with open(path, encoding="utf-8") as fh:
+                  print(json.load(fh)["count"])
+          ')"
+
+          echo "output-file=${output_file}" >> "${GITHUB_OUTPUT}"
+          echo "count=${count}" >> "${GITHUB_OUTPUT}"
 
       - name: Record scrape summary
         env:
