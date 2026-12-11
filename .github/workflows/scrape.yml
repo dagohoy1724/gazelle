@@ -1,0 +1,86 @@
+name: Scrape USGS Earthquakes
+
+on:
+  schedule:
+    # Fastest native GitHub Actions interval (every 5 minutes, offset from :00/:05 to reduce cron queue contention)
+    - cron: '1-59/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      feed:
+        description: USGS feed preset to scrape
+        required: false
+        type: choice
+        default: 2.5_day
+        options:
+          - 2.5_day
+          - all_day
+          - 4.5_week
+          - 2.5_week
+          - all_week
+          - significant_month
+          - 4.5_month
+          - 2.5_month
+          - all_month
+      format:
+        description: Output serialization format
+        required: false
+        type: choice
+        default: json
+        options:
+          - json
+          - csv
+
+permissions:
+  contents: read
+
+concurrency:
+  group: usgs-scrape
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    name: Scrape USGS Earthquake Map
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout usgs-scraper
+        uses: actions/checkout@v7
+        with:
+          repository: kebbbnnn/usgs-scraper
+          path: usgs-scraper
+          persist-credentials: false
+
+      - name: Scrape USGS earthquakes
+        id: scrape
+        uses: ./usgs-scraper
+        with:
+          feed: ${{ inputs.feed || '2.5_day' }}
+          format: ${{ inputs.format || 'json' }}
+          output: output/earthquakes.${{ inputs.format || 'json' }}
+          dom: "false"
+          detail: "false"
+
+      - name: Record scrape summary
+        env:
+          FEED: ${{ inputs.feed || '2.5_day' }}
+          FORMAT: ${{ inputs.format || 'json' }}
+          COUNT: ${{ steps.scrape.outputs.count }}
+          OUTPUT_FILE: ${{ steps.scrape.outputs.output-file }}
+        run: |
+          {
+            echo "### USGS Earthquake Scrape"
+            echo "- **Feed:** \`${FEED}\`"
+            echo "- **Format:** \`${FORMAT}\`"
+            echo "- **Count:** ${COUNT}"
+            echo "- **Output:** \`${OUTPUT_FILE}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload earthquake output artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: usgs-earthquakes-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ steps.scrape.outputs.output-file }}
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
