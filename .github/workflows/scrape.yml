@@ -67,6 +67,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           FEED: ${{ inputs.feed || '2.5_day' }}
           FORMAT: ${{ inputs.format || 'json' }}
+          TURSO_DATABASE_URL: ${{ vars.TURSO_DATABASE_URL || secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: |
           set -euo pipefail
           output_file="output/earthquakes.${FORMAT}"
@@ -90,8 +92,14 @@ jobs:
                   print(json.load(fh)["count"])
           ')"
 
+          turso_enabled="false"
+          if [[ -n "${TURSO_DATABASE_URL:-}" ]]; then
+            turso_enabled="true"
+          fi
+
           echo "output-file=${output_file}" >> "${GITHUB_OUTPUT}"
           echo "count=${count}" >> "${GITHUB_OUTPUT}"
+          echo "turso-enabled=${turso_enabled}" >> "${GITHUB_OUTPUT}"
 
       - name: Record scrape summary
         env:
@@ -99,6 +107,7 @@ jobs:
           FORMAT: ${{ inputs.format || 'json' }}
           COUNT: ${{ steps.scrape.outputs.count }}
           OUTPUT_FILE: ${{ steps.scrape.outputs.output-file }}
+          TURSO_ENABLED: ${{ steps.scrape.outputs.turso-enabled }}
         run: |
           {
             echo "### USGS Earthquake Scrape"
@@ -106,6 +115,7 @@ jobs:
             echo "- **Format:** \`${FORMAT}\`"
             echo "- **Count:** ${COUNT}"
             echo "- **Output:** \`${OUTPUT_FILE}\`"
+            echo "- **Turso persistence:** \`${TURSO_ENABLED}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload earthquake output artifact
