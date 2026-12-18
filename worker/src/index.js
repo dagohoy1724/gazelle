@@ -21,16 +21,25 @@ export function buildDispatchConfig(env) {
     );
   }
 
+  const source = env?.SCRAPE_SOURCE?.trim() || "all";
+  const feed = env?.SCRAPE_FEED?.trim() || "";
+  const format = env?.SCRAPE_FORMAT?.trim() || "json";
+
+  const inputs = {
+    source,
+    format,
+  };
+  if (feed) {
+    inputs.feed = feed;
+  }
+
   return {
     token,
     owner,
     repo,
     workflowId,
     ref,
-    inputs: {
-      feed: env?.SCRAPE_FEED?.trim() || "2.5_day",
-      format: env?.SCRAPE_FORMAT?.trim() || "json",
-    },
+    inputs,
   };
 }
 

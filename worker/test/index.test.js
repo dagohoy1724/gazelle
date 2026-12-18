@@ -9,7 +9,8 @@ const BASE_ENV = {
   GITHUB_REPO: "gazelle",
   GITHUB_WORKFLOW_ID: "scrape.yml",
   GITHUB_REF: "main",
-  SCRAPE_FEED: "2.5_day",
+  SCRAPE_SOURCE: "all",
+  SCRAPE_FEED: "",
   SCRAPE_FORMAT: "json",
 };
 
@@ -20,7 +21,7 @@ test("buildDispatchConfig throws when GITHUB_TOKEN is missing", () => {
   );
 });
 
-test("dispatchWorkflow posts expected GitHub workflow_dispatch payload", async () => {
+test("dispatchWorkflow posts expected GitHub workflow_dispatch payload for all sources", async () => {
   let capturedUrl;
   let capturedInit;
 
@@ -42,9 +43,22 @@ test("dispatchWorkflow posts expected GitHub workflow_dispatch payload", async (
   assert.deepEqual(JSON.parse(capturedInit.body), {
     ref: "main",
     inputs: {
-      feed: "2.5_day",
+      source: "all",
       format: "json",
     },
+  });
+});
+
+test("buildDispatchConfig includes feed when SCRAPE_FEED is configured", () => {
+  const config = buildDispatchConfig({
+    ...BASE_ENV,
+    SCRAPE_FEED: "usgs:4.5_week,phivolcs:latest",
+  });
+
+  assert.deepEqual(config.inputs, {
+    source: "all",
+    format: "json",
+    feed: "usgs:4.5_week,phivolcs:latest",
   });
 });
 

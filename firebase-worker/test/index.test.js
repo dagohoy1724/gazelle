@@ -154,14 +154,24 @@ test("closed-loop HTTP integration: replaces old Firebase RTDB values on each fe
     assert.deepEqual(Object.keys(firebaseStore.earthquakes), ["eq-keep", "eq-new"]);
     assert.equal(firebaseStore.earthquakes["eq-old"], undefined);
 
-    // Exercise default.scheduled directly with real-time timestamps.
+    // Exercise default.scheduled directly with real-time timestamps,
+    // verifying both USGS and PHIVOLCS records are synced together.
     const liveNowMs = Date.now();
     tursoRows = [
       { id: "eq-live", title: "M 4.4 - Live", magnitude: 4.4, time_ms: liveNowMs - 10_000 },
+      {
+        id: "phivolcs_2026_1218_090829_B1",
+        title: "M 4.8 - Lubang",
+        magnitude: 4.8,
+        time_ms: liveNowMs - 5_000,
+      },
     ];
     await worker.scheduled({ cron: "* * * * *" }, env);
-    assert.equal(firebaseStore.count, 1);
-    assert.deepEqual(Object.keys(firebaseStore.earthquakes), ["eq-live"]);
+    assert.equal(firebaseStore.count, 2);
+    assert.deepEqual(Object.keys(firebaseStore.earthquakes), [
+      "eq-live",
+      "phivolcs_2026_1218_090829_B1",
+    ]);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
