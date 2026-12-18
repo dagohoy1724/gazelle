@@ -142,7 +142,7 @@ export function decodeHranaValue(cell) {
   return cell.value ?? null;
 }
 
-function decodeHranaRows(result) {
+export function decodeHranaRows(result) {
   const cols = Array.isArray(result?.cols) ? result.cols : [];
   const rows = Array.isArray(result?.rows) ? result.rows : [];
 
@@ -159,19 +159,19 @@ function decodeHranaRows(result) {
 }
 
 /**
- * Query Turso for all earthquakes recorded within the configured lookback window.
+ * Execute one or more SQL statements against Turso's Hrana v2 HTTP pipeline API.
  */
-export async function fetchRecentEarthquakes(
+export async function executeTursoPipeline(
   config,
-  { nowMs = Date.now(), lookbackHours = 24, fetchImpl = fetch } = {}
+  statements,
+  { fetchImpl = fetch } = {}
 ) {
-  if (!Number.isFinite(lookbackHours) || lookbackHours <= 0) {
-    throw new Error("lookbackHours must be a positive number.");
+  if (!Array.isArray(statements) || statements.length === 0) {
+    return [];
   }
 
   const pipelineUrl = normalizeTursoPipelineUrl(config.databaseUrl);
   const authToken = config.authToken?.trim() || null;
-  const cutoffMs = Math.floor(nowMs - lookbackHours * MS_PER_HOUR);
 
   const headers = {
     "Content-Type": "application/json",
@@ -180,21 +180,19 @@ export async function fetchRecentEarthquakes(
     headers.Authorization = `Bearer ${authToken}`;
   }
 
+  const requests = statements.map(({ sql, args = [] }) => ({
+    type: "execute",
+    stmt: {
+      sql,
+      args: args.map((arg) => encodeHranaArg(arg)),
+    },
+  }));
+  requests.push({ type: "close" });
+
   const response = await fetchImpl(pipelineUrl, {
     method: "POST",
     headers,
-    body: JSON.stringify({
-      requests: [
-        {
-          type: "execute",
-          stmt: {
-            sql: RECENT_EARTHQUAKES_SQL,
-            args: [encodeHranaArg(cutoffMs)],
-          },
-        },
-        { type: "close" },
-      ],
-    }),
+    body: JSON.stringify({ requests }),
   });
 
   if (!response.ok) {
@@ -218,19 +216,44 @@ export async function fetchRecentEarthquakes(
     throw new Error("Turso response is missing 'results'.");
   }
 
-  const queryEntry = results[0];
-  if (queryEntry?.type === "error") {
-    const err = queryEntry.error || {};
-    const detail = err.code
-      ? `[${err.code}] ${err.message || "Unknown SQL error"}`
-      : err.message || "Unknown SQL error";
-    throw new Error(`Turso SQL execution error: ${detail}`);
+  const executeResults = [];
+  for (let i = 0; i < statements.length; i += 1) {
+    const entry = results[i];
+    if (entry?.type === "error") {
+      const err = entry.error || {};
+      const detail = err.code
+        ? `[${err.code}] ${err.message || "Unknown SQL error"}`
+        : err.message || "Unknown SQL error";
+      throw new Error(`Turso SQL execution error: ${detail}`);
+    }
+
+    const executeResult = entry?.response?.result;
+    if (!executeResult) {
+      throw new Error("Turso response is missing query execution result.");
+    }
+    executeResults.push(executeResult);
   }
 
-  const executeResult = queryEntry?.response?.result;
-  if (!executeResult) {
-    throw new Error("Turso response is missing query execution result.");
+  return executeResults;
+}
+
+/**
+ * Query Turso for all earthquakes recorded within the configured lookback window.
+ */
+export async function fetchRecentEarthquakes(
+  config,
+  { nowMs = Date.now(), lookbackHours = 24, fetchImpl = fetch } = {}
+) {
+  if (!Number.isFinite(lookbackHours) || lookbackHours <= 0) {
+    throw new Error("lookbackHours must be a positive number.");
   }
+
+  const cutoffMs = Math.floor(nowMs - lookbackHours * MS_PER_HOUR);
+  const [executeResult] = await executeTursoPipeline(
+    config,
+    [{ sql: RECENT_EARTHQUAKES_SQL, args: [cutoffMs] }],
+    { fetchImpl }
+  );
 
   return {
     earthquakes: decodeHranaRows(executeResult),

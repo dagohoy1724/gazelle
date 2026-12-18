@@ -1,0 +1,58 @@
+name: Deduplicate Turso Earthquakes
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview duplicates without modifying the Turso database
+        required: false
+        type: boolean
+        default: false
+      lookback_hours:
+        description: Optional lookback window in hours (leave blank to scan the entire earthquakes table)
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: usgs-scrape
+  cancel-in-progress: false
+
+jobs:
+  deduplicate:
+    name: Deduplicate Turso Earthquakes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Deduplicate earthquake records in Turso
+        env:
+          TURSO_DATABASE_URL: ${{ vars.TURSO_DATABASE_URL || secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          LOOKBACK_HOURS: ${{ inputs.lookback_hours }}
+          REPORT_PATH: output/dedup-report.json
+        run: node scripts/turso-dedup/turso-dedup.mjs
+
+      - name: Upload deduplication report artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: turso-dedup-${{ github.run_number }}-${{ github.run_attempt }}
+          path: output/dedup-report.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: ignore
