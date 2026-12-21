@@ -82,8 +82,12 @@ jobs:
             --source "${SOURCE}"
             --format "${FORMAT}"
             --output "${output_file}"
+            --timezone UTC
             --no-dom
             --no-detail
+            --no-turso-dom
+            --turso-ignore-volatile-fields
+            --turso-earthquakes-only
           )
           if [[ -n "${effective_feed}" ]]; then
             args+=(--feed "${effective_feed}")
