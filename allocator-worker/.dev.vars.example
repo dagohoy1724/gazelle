@@ -1,0 +1,8 @@
+# Copy to .dev.vars for local `wrangler dev` testing (never commit .dev.vars).
+# Admin bearer token protecting /v1/admin/* endpoints (generate with: openssl rand -hex 32)
+ADMIN_API_KEY=replace-with-strong-random-token
+
+# One Firebase Admin SDK service account JSON secret per registered PROJECT_ID.
+# Naming convention: FIREBASE_SA_ + PROJECT_ID.toUpperCase().replaceAll("-", "_")
+# Example for project_id "gazelle-shard-1":
+# FIREBASE_SA_GAZELLE_SHARD_1={"type":"service_account","project_id":"gazelle-shard-1","client_email":"...","private_key":"..."}

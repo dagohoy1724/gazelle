@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import { verify as verifySignature } from "node:crypto";
+import test from "node:test";
+
+import { clearJwksCache } from "../src/auth.js";
+import { toServiceAccountSecretName } from "../src/db.js";
+import { createRequestHandler } from "../src/index.js";
+import {
+  createJwksFetchMock,
+  createRsaTestKeyPair,
+  createTestD1Database,
+  makeServiceAccountJson,
+  signTestJwt,
+} from "./helpers/d1-sqlite.js";
+
+const CENTRAL_PROJECT_ID = "gazelle-6c0d4";
+const ADMIN_API_KEY = "test-admin-secret-token";
+const NOW_MS = Date.UTC(2026, 11, 25, 6, 30, 0);
+const NOW_SEC = Math.floor(NOW_MS / 1000);
+
+function makeTestHarness() {
+  clearJwksCache();
+  const db = createTestD1Database();
+  const authKey = createRsaTestKeyPair();
+  const shardKeyA = createRsaTestKeyPair();
+  const shardKeyB = createRsaTestKeyPair();
+  const jwks = createJwksFetchMock({ "auth-kid": authKey.publicJwk });
+  const logs = [];
+
+  const env = {
+    DB: db,
+    CENTRAL_FIREBASE_PROJECT_ID: CENTRAL_PROJECT_ID,
+    ADMIN_API_KEY,
+    DEFAULT_MAX_CAPACITY: "2",
+    ALLOWED_ORIGINS: "https://admin.example.com",
+    [toServiceAccountSecretName("shard-alpha")]: makeServiceAccountJson(
+      "shard-alpha",
+      shardKeyA
+    ),
+    [toServiceAccountSecretName("shard-beta")]: makeServiceAccountJson(
+      "shard-beta",
+      shardKeyB
+    ),
+  };
+
+  const handle = createRequestHandler({
+    nowMs: NOW_MS,
+    fetchImpl: jwks.fetchImpl,
+    logger: (level, fields) => logs.push({ level, ...fields }),
+  });
+
+  const makeUserToken = (uid) =>
+    signTestJwt(
+      { alg: "RS256", typ: "JWT", kid: "auth-kid" },
+      {
+        iss: `https://securetoken.google.com/${CENTRAL_PROJECT_ID}`,
+        aud: CENTRAL_PROJECT_ID,
+        sub: uid,
+        iat: NOW_SEC - 10,
+        exp: NOW_SEC + 3600,
+        auth_time: NOW_SEC - 10,
+      },
+      authKey.privatePem
+    );
+
+  return { db, env, handle, logs, makeUserToken, shardKeys: { "shard-alpha": shardKeyA, "shard-beta": shardKeyB } };
+}
+
+test("end-to-end HTTP lifecycle: health, admin register, allocate, sticky repeat, custom token verification, and zero secret leaks", async () => {
+  const { db, env, handle, logs, makeUserToken, shardKeys } = makeTestHarness();
+
+  const healthRes = await handle(new Request("https://allocator.example.com/health"), env);
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers.get("Cache-Control"), "no-store");
+  assert.equal(healthRes.headers.get("X-Content-Type-Options"), "nosniff");
+
+  const registerRes = await handle(
+    new Request("https://allocator.example.com/v1/admin/projects/register", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ADMIN_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projects: [
+          {
+            project_id: "shard-alpha",
+            database_url: "https://shard-alpha-default-rtdb.asia-southeast1.firebasedatabase.app",
+            api_key: "alpha-api-key",
+          },
+          {
+            project_id: "shard-beta",
+            database_url: "https://shard-beta-default-rtdb.asia-southeast1.firebasedatabase.app",
+            api_key: "beta-api-key",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  assert.equal(registerRes.status, 200);
+  const registerJson = await registerRes.json();
+  assert.equal(registerJson.created, 2);
+
+  const userToken = await makeUserToken("mobile-user-1");
+
+  const meBefore = await handle(
+    new Request("https://allocator.example.com/v1/allocations/me", {
+      headers: { Authorization: `Bearer ${userToken}` },
+    }),
+    env
+  );
+  assert.equal(meBefore.status, 404);
+
+  const allocFirstRes = await handle(
+    new Request("https://allocator.example.com/v1/allocations", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}` },
+    }),
+    env
+  );
+  assert.equal(allocFirstRes.status, 201);
+  const allocFirst = await allocFirstRes.json();
+  assert.equal(allocFirst.is_new_assignment, true);
+  assert.equal(allocFirst.uid, "mobile-user-1");
+  assert.equal(allocFirst.firebase_config.project_id, allocFirst.project_id);
+
+  // Verify the minted custom token cryptographically against the assigned shard's public key.
+  const [h, p, s] = allocFirst.custom_token.split(".");
+  const customClaims = JSON.parse(Buffer.from(p, "base64url").toString("utf8"));
+  assert.equal(customClaims.uid, "mobile-user-1");
+  assert.equal(
+    verifySignature(
+      "RSA-SHA256",
+      Buffer.from(`${h}.${p}`),
+      shardKeys[allocFirst.project_id].publicKey,
+      Buffer.from(s, "base64url")
+    ),
+    true
+  );
+
+  // Repeat allocation returns 200 and same sticky project.
+  const allocSecondRes = await handle(
+    new Request("https://allocator.example.com/v1/allocations", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}` },
+    }),
+    env
+  );
+  assert.equal(allocSecondRes.status, 200);
+  const allocSecond = await allocSecondRes.json();
+  assert.equal(allocSecond.is_new_assignment, false);
+  assert.equal(allocSecond.project_id, allocFirst.project_id);
+
+  const meAfter = await handle(
+    new Request("https://allocator.example.com/v1/allocations/me", {
+      headers: { Authorization: `Bearer ${userToken}` },
+    }),
+    env
+  );
+  assert.equal(meAfter.status, 200);
+
+  // Structured logs must never contain raw tokens, admin key, or private keys.
+  const serializedLogs = JSON.stringify(logs);
+  assert.equal(serializedLogs.includes(ADMIN_API_KEY), false);
+  assert.equal(serializedLogs.includes(userToken), false);
+  assert.equal(serializedLogs.includes(allocFirst.custom_token), false);
+  assert.equal(serializedLogs.includes("PRIVATE KEY"), false);
+  db.close();
+});
+
+test("HTTP router enforces auth, method, content-type, payload size, encoding, and CORS rules", async () => {
+  const { db, env, handle } = makeTestHarness();
+
+  const missingAuth = await handle(
+    new Request("https://allocator.example.com/v1/allocations", { method: "POST" }),
+    env
+  );
+  assert.equal(missingAuth.status, 401);
+
+  const wrongAdmin = await handle(
+    new Request("https://allocator.example.com/v1/admin/projects", {
+      headers: { Authorization: "Bearer nope" },
+    }),
+    env
+  );
+  assert.equal(wrongAdmin.status, 401);
+
+  const wrongMethod = await handle(
+    new Request("https://allocator.example.com/v1/allocations", { method: "GET" }),
+    env
+  );
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get("Allow"), "POST");
+
+  const notFound = await handle(
+    new Request("https://allocator.example.com/v1/does-not-exist"),
+    env
+  );
+  assert.equal(notFound.status, 404);
+
+  const badEncoding = await handle(
+    new Request("https://allocator.example.com/v1/admin/projects/%E0%A4%A", {
+      headers: { Authorization: `Bearer ${ADMIN_API_KEY}` },
+    }),
+    env
+  );
+  assert.equal(badEncoding.status, 400);
+
+  const badMediaType = await handle(
+    new Request("https://allocator.example.com/v1/admin/projects", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ADMIN_API_KEY}`,
+        "Content-Type": "text/plain",
+      },
+      body: "{}",
+    }),
+    env
+  );
+  assert.equal(badMediaType.status, 415);
+
+  const oversized = await handle(
+    new Request("https://allocator.example.com/v1/admin/projects", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ADMIN_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ notes: "x".repeat(20_000) }),
+    }),
+    env
+  );
+  assert.equal(oversized.status, 413);
+
+  const allowedCors = await handle(
+    new Request("https://allocator.example.com/v1/admin/projects", {
+      method: "OPTIONS",
+      headers: { Origin: "https://admin.example.com" },
+    }),
+    env
+  );
+  assert.equal(allowedCors.status, 204);
+  assert.equal(
+    allowedCors.headers.get("Access-Control-Allow-Origin"),
+    "https://admin.example.com"
+  );
+
+  const deniedCors = await handle(
+    new Request("https://allocator.example.com/v1/admin/projects", {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example.com" },
+    }),
+    env
+  );
+  assert.equal(deniedCors.headers.get("Access-Control-Allow-Origin"), null);
+  db.close();
+});

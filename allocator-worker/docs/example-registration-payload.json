@@ -1,0 +1,33 @@
+{
+  "projects": [
+    {
+      "project_id": "gazelle-shard-1",
+      "database_url": "https://gazelle-shard-1-default-rtdb.asia-southeast1.firebasedatabase.app",
+      "api_key": "AIzaSyExampleKeyForShardOneOnly",
+      "google_app_id": "1:111111111111:ios:abcdef1111111111111111",
+      "gcm_sender_id": "111111111111",
+      "bundle_id": "com.example.gazelle",
+      "storage_bucket": "gazelle-shard-1.firebasestorage.app",
+      "client_id": "111111111111-example.apps.googleusercontent.com",
+      "plist_metadata": {
+        "IS_ADS_ENABLED": false,
+        "IS_ANALYTICS_ENABLED": false,
+        "IS_APPINVITE_ENABLED": true,
+        "IS_GCM_ENABLED": true,
+        "IS_SIGNIN_ENABLED": true
+      },
+      "max_capacity": 100
+    },
+    {
+      "project_id": "gazelle-shard-2",
+      "database_url": "https://gazelle-shard-2-default-rtdb.asia-southeast1.firebasedatabase.app",
+      "api_key": "AIzaSyExampleKeyForShardTwoOnly",
+      "google_app_id": "1:222222222222:ios:abcdef2222222222222222",
+      "gcm_sender_id": "222222222222",
+      "bundle_id": "com.example.gazelle",
+      "storage_bucket": "gazelle-shard-2.firebasestorage.app",
+      "client_id": "222222222222-example.apps.googleusercontent.com",
+      "max_capacity": 100
+    }
+  ]
+}

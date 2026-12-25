@@ -1,0 +1,16 @@
+{
+  "name": "gazelle-rtdb-allocator",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy",
+    "db:migrate:local": "npx wrangler d1 migrations apply gazelle-rtdb-allocator --local",
+    "db:migrate:remote": "npx wrangler d1 migrations apply gazelle-rtdb-allocator --remote",
+    "register:plists:dry-run": "node ../scripts/plist-register/register-plists.mjs --dir ../files/service-configs --dry-run",
+    "register:plists": "node ../scripts/plist-register/register-plists.mjs --dir ../files/service-configs",
+    "secrets:upload:dry-run": "node ../scripts/plist-register/upload-adminsdk-secrets.mjs --dir ../files/adminsdk-configs --worker-dir . --dry-run",
+    "secrets:upload": "node ../scripts/plist-register/upload-adminsdk-secrets.mjs --dir ../files/adminsdk-configs --worker-dir ."
+  }
+}

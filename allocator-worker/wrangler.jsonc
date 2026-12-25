@@ -1,0 +1,23 @@
+{
+	"name": "gazelle-rtdb-allocator",
+	"main": "src/index.js",
+	"compatibility_date": "2026-04-01",
+	"workers_dev": true,
+	"observability": {
+		"enabled": true
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "gazelle-rtdb-allocator",
+			"database_id": "5b175d3c-b472-4b49-846b-8c956cc6b5d0",
+			"migrations_dir": "migrations"
+		}
+	],
+	"vars": {
+		"CENTRAL_FIREBASE_PROJECT_ID": "gazelle-6c0d4",
+		"DEFAULT_MAX_CAPACITY": "100",
+		"ALLOWED_ORIGINS": "",
+		"ALLOW_INSECURE_HTTP": "false"
+	}
+}
