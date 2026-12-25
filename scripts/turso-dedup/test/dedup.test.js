@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { EARTHQUAKE_COLUMNS } from "../../../firebase-worker/src/turso.js";
+import { EARTHQUAKE_COLUMNS } from "../../lib/turso.mjs";
 import {
   formatCsvTokens,
   haversineKm,

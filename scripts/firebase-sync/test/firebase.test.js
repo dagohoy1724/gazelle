@@ -8,7 +8,7 @@ import {
   clearTokenCache,
   replaceEarthquakesInFirebase,
   sanitizeFirebaseKey,
-} from "../src/firebase.js";
+} from "../firebase.mjs";
 
 test("sanitizeFirebaseKey replaces forbidden RTDB characters", () => {
   assert.equal(sanitizeFirebaseKey("us7000abcd"), "us7000abcd");

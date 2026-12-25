@@ -14,9 +14,12 @@
     "GITHUB_OWNER": "dagohoy1724",
     "GITHUB_REPO": "gazelle",
     "GITHUB_WORKFLOW_ID": "scrape.yml",
+    "SYNC_WORKFLOW_ID": "sync-firebase.yml",
     "GITHUB_REF": "main",
     "SCRAPE_SOURCE": "all",
     "SCRAPE_FEED": "",
-    "SCRAPE_FORMAT": "json"
+    "SCRAPE_FORMAT": "json",
+    "SYNC_DB_PATH": "",
+    "SYNC_LOOKBACK_HOURS": ""
   }
 }

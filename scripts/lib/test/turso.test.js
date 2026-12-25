@@ -6,7 +6,7 @@ import {
   encodeHranaArg,
   fetchRecentEarthquakes,
   normalizeTursoPipelineUrl,
-} from "../src/turso.js";
+} from "../turso.mjs";
 
 test("normalizeTursoPipelineUrl maps libsql/wss/ws schemes and appends /v2/pipeline", () => {
   assert.equal(

@@ -7,7 +7,7 @@ import {
   decodeHranaRows,
   executeTursoPipeline,
   normalizeTursoPipelineUrl,
-} from "../../firebase-worker/src/turso.js";
+} from "../lib/turso.mjs";
 import {
   CROSS_SOURCE_TIME_WINDOW_MS,
   planEarthquakeDeduplication,

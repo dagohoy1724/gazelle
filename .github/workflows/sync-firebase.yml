@@ -1,0 +1,53 @@
+name: Sync Earthquakes to Firebase
+
+on:
+  schedule:
+    # Fastest native GitHub Actions fallback interval (offset from scrape.yml's 1-59/5)
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      lookback_hours:
+        description: Lookback window in hours (leave blank for default of 24)
+        required: false
+        type: string
+        default: ''
+      db_path:
+        description: Firebase RTDB path to replace (leave blank for default of /earthquakes)
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firebase-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Turso to Firebase RTDB
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync recent earthquakes from Turso to Firebase RTDB
+        env:
+          TURSO_DATABASE_URL: ${{ vars.TURSO_DATABASE_URL || secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          FIREBASE_DATABASE_URL: ${{ vars.FIREBASE_DATABASE_URL || secrets.FIREBASE_DATABASE_URL || 'https://gazelle-6c0d4-default-rtdb.asia-southeast1.firebasedatabase.app/' }}
+          FIREBASE_DB_PATH: ${{ inputs.db_path || vars.FIREBASE_DB_PATH || '/earthquakes' }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FIREBASE_DATABASE_SECRET: ${{ secrets.FIREBASE_DATABASE_SECRET || secrets.FIREBASE_AUTH_TOKEN }}
+          LOOKBACK_HOURS: ${{ inputs.lookback_hours || vars.LOOKBACK_HOURS || '24' }}
+        run: node scripts/firebase-sync/sync-firebase.mjs
