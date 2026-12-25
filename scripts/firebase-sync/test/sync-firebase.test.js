@@ -613,3 +613,147 @@ test("CLI multi-target sync discovers shards from allocator, exchanges OAuth2 to
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("CLI allocator-oauth2 mode requests include_tokens=true, uses per-target tokens, ignores stale local SA, and isolates token_error", async () => {
+  clearTokenCache();
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+
+  const nowMs = Date.now();
+  let staleTokenCalls = 0;
+  let returnTokenError = false;
+  const authHeadersByPath = new Map();
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(chunk);
+    }
+    const reqUrl = new URL(req.url, "http://127.0.0.1");
+
+    if (req.method === "POST" && reqUrl.pathname === "/v2/pipeline") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                type: "execute",
+                result: {
+                  cols: [{ name: "id" }, { name: "magnitude" }, { name: "time_ms" }],
+                  rows: [
+                    [
+                      { type: "text", value: "eq-oauth2-1" },
+                      { type: "float", value: 4.3 },
+                      { type: "integer", value: String(nowMs - 60_000) },
+                    ],
+                  ],
+                },
+              },
+            },
+            { type: "ok", response: { type: "close" } },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (req.method === "GET" && reqUrl.pathname === "/v1/sync/targets") {
+      assert.equal(reqUrl.searchParams.get("include_tokens"), "true");
+      const base = `http://127.0.0.1:${server.address().port}`;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          targets: [
+            {
+              project_id: "gazelle-6c0d4",
+              database_url: `${base}/shard-1`,
+              access_token: "ya29.tok_shard_1",
+            },
+            returnTokenError
+              ? {
+                  project_id: "gazelle2-5ad1a",
+                  database_url: `${base}/shard-2`,
+                  token_error: "Service account secret missing",
+                }
+              : {
+                  project_id: "gazelle2-5ad1a",
+                  database_url: `${base}/shard-2`,
+                  access_token: "ya29.tok_shard_2",
+                },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && reqUrl.pathname === "/stale-token") {
+      staleTokenCalls += 1;
+      res.writeHead(500);
+      res.end("should not be called");
+      return;
+    }
+
+    if (req.method === "PUT" && reqUrl.pathname.endsWith("/earthquakes.json")) {
+      authHeadersByPath.set(reqUrl.pathname, req.headers.authorization);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("Not Found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const tempDir = mkdtempSync(join(tmpdir(), "gazelle-oauth2-sync-"));
+  const summaryPath = join(tempDir, "summary.md");
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const staleServiceAccountJson = JSON.stringify({
+    client_email: "stale@gazelle-6c0d4.iam.gserviceaccount.com",
+    private_key: privateKey,
+    token_uri: `${baseUrl}/stale-token`,
+  });
+
+  try {
+    const okRun = await runCli({
+      TURSO_DATABASE_URL: baseUrl,
+      TURSO_AUTH_TOKEN: "turso_tok",
+      ALLOCATOR_SYNC_URL: `${baseUrl}/v1/sync/targets`,
+      ALLOCATOR_SYNC_API_KEY: "sync_tok_test",
+      FIREBASE_SERVICE_ACCOUNT_JSON: staleServiceAccountJson,
+      GITHUB_STEP_SUMMARY: summaryPath,
+    });
+
+    assert.equal(okRun.code, 0, okRun.stderr);
+    assert.equal(staleTokenCalls, 0);
+    assert.equal(authHeadersByPath.get("/shard-1/earthquakes.json"), "Bearer ya29.tok_shard_1");
+    assert.equal(authHeadersByPath.get("/shard-2/earthquakes.json"), "Bearer ya29.tok_shard_2");
+    const summary = readFileSync(summaryPath, "utf8");
+    assert.match(summary, /\*\*Auth mode:\*\* `allocator-oauth2`/);
+    assert.match(summary, /\*\*Targets succeeded:\*\* 2\/2/);
+    assert.doesNotMatch(okRun.stdout + okRun.stderr + summary, /ya29\.tok_shard_/);
+
+    authHeadersByPath.clear();
+    returnTokenError = true;
+    const partialRun = await runCli({
+      TURSO_DATABASE_URL: baseUrl,
+      TURSO_AUTH_TOKEN: "turso_tok",
+      ALLOCATOR_SYNC_URL: `${baseUrl}/v1/sync/targets`,
+      ALLOCATOR_SYNC_API_KEY: "sync_tok_test",
+      FIREBASE_SERVICE_ACCOUNT_JSON: staleServiceAccountJson,
+    });
+
+    assert.equal(partialRun.code, 1);
+    assert.equal(staleTokenCalls, 0);
+    assert.deepEqual([...authHeadersByPath.keys()], ["/shard-1/earthquakes.json"]);
+    assert.match(partialRun.stderr, /Service account secret missing/);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

@@ -157,7 +157,14 @@ async function routeRequest(request, env, matched, url, options, context) {
     const db = requireDatabase(env);
     const includeAll =
       url.searchParams.get("include_all")?.trim().toLowerCase() === "true";
-    const data = await listSyncTargets(db, { includeAll });
+    const includeTokens =
+      url.searchParams.get("include_tokens")?.trim().toLowerCase() === "true";
+    const data = await listSyncTargets(db, env, {
+      includeAll,
+      includeTokens,
+      nowMs: options.nowMs,
+      fetchImpl: options.fetchImpl,
+    });
     return { status: 200, data };
   }
 

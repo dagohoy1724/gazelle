@@ -1,4 +1,8 @@
-import { hasValidServiceAccountSecret } from "./auth.js";
+import {
+  getProjectAccessToken,
+  hasValidServiceAccountSecret,
+  requireProjectServiceAccount,
+} from "./auth.js";
 import {
   buildFirebaseClientConfig,
   classifyDbError,
@@ -429,23 +433,70 @@ export async function listProjects(db, env, { statusFilter = null } = {}) {
   return { summary, projects };
 }
 
-export async function listSyncTargets(db, { includeAll = false } = {}) {
+export async function listSyncTargets(
+  db,
+  env = null,
+  {
+    includeAll = false,
+    includeTokens = false,
+    nowMs = Date.now(),
+    fetchImpl = fetch,
+  } = {}
+) {
   const sql = includeAll
-    ? `SELECT project_id, database_url, status, assigned_count
+    ? `SELECT project_id, database_url, status, assigned_count, service_account_secret_name
        FROM firebase_projects
        ORDER BY project_id ASC`
-    : `SELECT project_id, database_url, status, assigned_count
+    : `SELECT project_id, database_url, status, assigned_count, service_account_secret_name
        FROM firebase_projects
        WHERE status = 'active' OR assigned_count > 0
        ORDER BY project_id ASC`;
 
   const { results } = await db.prepare(sql).all();
-  const targets = (results || []).map((row) => ({
-    project_id: row.project_id,
-    database_url: row.database_url,
-    status: row.status,
-    assigned_count: Number(row.assigned_count),
-  }));
+  const rows = results || [];
+
+  if (!includeTokens) {
+    return {
+      targets: rows.map((row) => ({
+        project_id: row.project_id,
+        database_url: row.database_url,
+        status: row.status,
+        assigned_count: Number(row.assigned_count),
+      })),
+    };
+  }
+
+  const targets = await Promise.all(
+    rows.map(async (row) => {
+      const base = {
+        project_id: row.project_id,
+        database_url: row.database_url,
+        status: row.status,
+        assigned_count: Number(row.assigned_count),
+      };
+      try {
+        const serviceAccount = requireProjectServiceAccount(
+          env,
+          row.project_id,
+          row.service_account_secret_name
+        );
+        const { accessToken, expiresIn } = await getProjectAccessToken(
+          serviceAccount,
+          { nowMs, fetchImpl }
+        );
+        return {
+          ...base,
+          access_token: accessToken,
+          access_token_expires_in: expiresIn,
+        };
+      } catch (err) {
+        return {
+          ...base,
+          token_error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    })
+  );
 
   return { targets };
 }

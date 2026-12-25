@@ -3,8 +3,10 @@ import { verify as verifySignature } from "node:crypto";
 import test from "node:test";
 
 import {
+  clearAccessTokenCache,
   clearJwksCache,
   extractBearerToken,
+  getProjectAccessToken,
   IDENTITY_TOOLKIT_AUD,
   mintFirebaseCustomToken,
   parseProjectServiceAccount,
@@ -349,4 +351,53 @@ test("mintFirebaseCustomToken signs verifiable Firebase custom JWT and blocks re
       }),
     (err) => err.code === "INVALID_CUSTOM_CLAIMS"
   );
+});
+
+test("getProjectAccessToken signs RS256 OAuth2 assertion with RTDB scopes and caches token", async () => {
+  clearAccessTokenCache();
+  const keyPair = createRsaTestKeyPair();
+  const sa = parseProjectServiceAccount(
+    makeServiceAccountJson("gazelle-shard-1", keyPair),
+    "gazelle-shard-1"
+  );
+
+  let exchangeCalls = 0;
+  const mockFetch = async (url, init) => {
+    exchangeCalls += 1;
+    assert.equal(url, "https://oauth2.googleapis.com/token");
+    assert.equal(init.method, "POST");
+    const params = new URLSearchParams(init.body);
+    assert.equal(params.get("grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer");
+    const [headerSeg, payloadSeg, sigSeg] = params.get("assertion").split(".");
+    const payload = JSON.parse(Buffer.from(payloadSeg, "base64url").toString("utf8"));
+    assert.equal(payload.iss, sa.clientEmail);
+    assert.equal(payload.aud, "https://oauth2.googleapis.com/token");
+    assert.match(payload.scope, /firebase\.database/);
+    assert.match(payload.scope, /userinfo\.email/);
+    assert.equal(
+      verifySignature(
+        "RSA-SHA256",
+        Buffer.from(`${headerSeg}.${payloadSeg}`),
+        keyPair.publicKey,
+        Buffer.from(sigSeg, "base64url")
+      ),
+      true
+    );
+    return new Response(
+      JSON.stringify({ access_token: "ya29.shard_token", expires_in: 3600 }),
+      { status: 200 }
+    );
+  };
+
+  const first = await getProjectAccessToken(sa, { nowMs: NOW_MS, fetchImpl: mockFetch });
+  const second = await getProjectAccessToken(sa, {
+    nowMs: NOW_MS + 60_000,
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(first.accessToken, "ya29.shard_token");
+  assert.equal(first.expiresIn, 3600);
+  assert.equal(second.accessToken, "ya29.shard_token");
+  assert.equal(second.expiresIn, 3540);
+  assert.equal(exchangeCalls, 1);
 });

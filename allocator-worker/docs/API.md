@@ -89,9 +89,13 @@ Requires `Authorization: Bearer <SYNC_API_KEY>` (separate from `ADMIN_API_KEY`).
 
 ### `GET /v1/sync/targets`
 
-Returns RTDB instances that should receive synced data. By default includes every project where `status = 'active' OR assigned_count > 0`, so `disabled` or `maintenance` shards with sticky users continue receiving fresh data. Pass `?include_all=true` to include empty non-active projects.
+Returns RTDB instances that should receive synced data. By default includes every project where `status = 'active' OR assigned_count > 0`, so `disabled` or `maintenance` shards with sticky users continue receiving fresh data.
 
-**Response `200`:**
+Query parameters:
+- `include_all=true` — include empty non-active projects.
+- `include_tokens=true` — exchange each project's `FIREBASE_SA_*` Worker secret internally with Google OAuth2 (`firebase.database` + `userinfo.email` scopes) and return a short-lived 1-hour `access_token` (cached in isolate memory; private keys are never exposed). Token failures are isolated per target via `token_error`.
+
+**Response `200` (with `?include_tokens=true`):**
 ```json
 {
   "targets": [
@@ -99,13 +103,17 @@ Returns RTDB instances that should receive synced data. By default includes ever
       "project_id": "gazelle-6c0d4",
       "database_url": "https://gazelle-6c0d4-default-rtdb.asia-southeast1.firebasedatabase.app",
       "status": "active",
-      "assigned_count": 2
+      "assigned_count": 2,
+      "access_token": "ya29....",
+      "access_token_expires_in": 3600
     },
     {
       "project_id": "gazelle2-5ad1a",
       "database_url": "https://gazelle2-5ad1a-default-rtdb.asia-southeast1.firebasedatabase.app",
       "status": "active",
-      "assigned_count": 2
+      "assigned_count": 2,
+      "access_token": "ya29....",
+      "access_token_expires_in": 3600
     }
   ]
 }

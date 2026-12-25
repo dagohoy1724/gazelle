@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { verify as verifySignature } from "node:crypto";
 import test from "node:test";
 
-import { clearJwksCache } from "../src/auth.js";
+import { clearAccessTokenCache, clearJwksCache } from "../src/auth.js";
 import { toServiceAccountSecretName } from "../src/db.js";
 import { createRequestHandler } from "../src/index.js";
 import {
@@ -355,5 +355,80 @@ test("GET /v1/sync/targets enforces SYNC_API_KEY, exposes zero secrets, and incl
     allBody.targets.map((t) => t.project_id),
     ["shard-alpha", "shard-beta", "shard-empty-disabled"]
   );
+  db.close();
+});
+
+test("GET /v1/sync/targets?include_tokens=true mints per-project OAuth2 tokens and isolates failures", async () => {
+  clearAccessTokenCache();
+  const { db, env, handle, shardKeys } = makeTestHarness();
+  delete env[toServiceAccountSecretName("shard-beta")];
+
+  await handle(
+    new Request("https://allocator.example.com/v1/admin/projects/register", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ADMIN_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projects: [
+          {
+            project_id: "shard-alpha",
+            database_url: "https://shard-alpha-default-rtdb.asia-southeast1.firebasedatabase.app",
+          },
+          {
+            project_id: "shard-beta",
+            database_url: "https://shard-beta-default-rtdb.asia-southeast1.firebasedatabase.app",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+
+  let oauthCalls = 0;
+  const tokenHandle = createRequestHandler({
+    nowMs: NOW_MS,
+    logger: () => {},
+    fetchImpl: async (url, init) => {
+      assert.equal(url, "https://oauth2.googleapis.com/token");
+      oauthCalls += 1;
+      const params = new URLSearchParams(init.body);
+      const [h, p, s] = params.get("assertion").split(".");
+      assert.equal(
+        verifySignature(
+          "RSA-SHA256",
+          Buffer.from(`${h}.${p}`),
+          shardKeys["shard-alpha"].publicKey,
+          Buffer.from(s, "base64url")
+        ),
+        true
+      );
+      return new Response(
+        JSON.stringify({ access_token: "ya29.alpha_only", expires_in: 3600 }),
+        { status: 200 }
+      );
+    },
+  });
+
+  const res = await tokenHandle(
+    new Request("https://allocator.example.com/v1/sync/targets?include_tokens=true", {
+      headers: { Authorization: `Bearer ${SYNC_API_KEY}` },
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const raw = await res.text();
+  assert.equal(raw.includes("PRIVATE KEY"), false);
+  assert.equal(raw.includes("FIREBASE_SA_"), false);
+
+  const body = JSON.parse(raw);
+  assert.equal(oauthCalls, 1);
+  assert.equal(body.targets[0].project_id, "shard-alpha");
+  assert.equal(body.targets[0].access_token, "ya29.alpha_only");
+  assert.equal(body.targets[0].access_token_expires_in, 3600);
+  assert.equal(body.targets[1].project_id, "shard-beta");
+  assert.equal(body.targets[1].access_token, undefined);
+  assert.match(body.targets[1].token_error, /not provisioned/i);
   db.close();
 });

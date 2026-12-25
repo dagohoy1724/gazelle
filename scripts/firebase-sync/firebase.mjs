@@ -254,10 +254,13 @@ export async function replaceEarthquakesInFirebase(
   };
   const queryParams = { print: "silent" };
 
+  const accessTokenOverride = config.accessToken?.trim();
   const serviceAccountJson = config.serviceAccountJson?.trim();
   const databaseSecret = config.databaseSecret?.trim();
 
-  if (serviceAccountJson) {
+  if (accessTokenOverride) {
+    headers.Authorization = `Bearer ${accessTokenOverride}`;
+  } else if (serviceAccountJson) {
     const accessToken = await getServiceAccountAccessToken(serviceAccountJson, {
       nowMs,
       fetchImpl,
@@ -281,10 +284,12 @@ export async function replaceEarthquakesInFirebase(
 
   if (!response.ok) {
     const bodyText = (await response.text()).trim().slice(0, ERROR_PREVIEW_LIMIT);
-    const hasAuth = Boolean(serviceAccountJson || databaseSecret);
+    const hasAuth = Boolean(
+      accessTokenOverride || serviceAccountJson || databaseSecret
+    );
     const hint =
       (response.status === 401 || response.status === 403) && !hasAuth
-        ? " (configure FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_DATABASE_SECRET)"
+        ? " (configure ALLOCATOR_SYNC_URL with include_tokens, FIREBASE_SERVICE_ACCOUNT_JSON, or FIREBASE_DATABASE_SECRET)"
         : "";
     throw new Error(`Firebase RTDB PUT failed (${response.status})${hint}: ${bodyText}`);
   }

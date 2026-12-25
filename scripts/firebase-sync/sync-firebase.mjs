@@ -61,7 +61,16 @@ export function buildSyncConfig(env) {
         "Missing required ALLOCATOR_SYNC_API_KEY when ALLOCATOR_SYNC_URL is set."
       );
     }
-    allocator = { syncUrl, apiKey: allocatorSyncApiKey };
+    const rawIncludeTokens = String(
+      env?.ALLOCATOR_SYNC_INCLUDE_TOKENS ?? "true"
+    )
+      .trim()
+      .toLowerCase();
+    allocator = {
+      syncUrl,
+      apiKey: allocatorSyncApiKey,
+      includeTokens: rawIncludeTokens !== "false",
+    };
   } else if (!firebaseDatabaseUrl) {
     throw new Error(
       "Missing required ALLOCATOR_SYNC_URL or FIREBASE_DATABASE_URL binding."
@@ -102,13 +111,18 @@ export function buildSyncConfig(env) {
 }
 
 /**
- * Fetch non-secret RTDB target URLs from the allocator Worker.
+ * Fetch RTDB target URLs (and optional short-lived OAuth2 tokens) from the allocator Worker.
  */
 export async function fetchSyncTargets(
   allocatorConfig,
   { fetchImpl = fetch } = {}
 ) {
-  const response = await fetchImpl(allocatorConfig.syncUrl, {
+  const requestUrl = new URL(allocatorConfig.syncUrl);
+  if (allocatorConfig.includeTokens) {
+    requestUrl.searchParams.set("include_tokens", "true");
+  }
+
+  const response = await fetchImpl(requestUrl.toString(), {
     method: "GET",
     headers: {
       Accept: "application/json",
@@ -154,9 +168,23 @@ export async function fetchSyncTargets(
     }
     seenProjectIds.add(projectId);
 
+    const accessToken =
+      typeof item?.access_token === "string" && item.access_token.trim()
+        ? item.access_token.trim()
+        : null;
+    const tokenError =
+      typeof item?.token_error === "string" && item.token_error.trim()
+        ? item.token_error.trim()
+        : null;
+
     targets.push({
       projectId,
-      databaseUrl: validateHttpUrl(databaseUrlRaw, `database_url for '${projectId}'`),
+      databaseUrl: validateHttpUrl(
+        databaseUrlRaw,
+        `database_url for '${projectId}'`
+      ),
+      ...(accessToken ? { accessToken } : {}),
+      ...(tokenError ? { tokenError } : {}),
     });
   }
 
@@ -181,8 +209,12 @@ async function fanOutPayloadToTargets(
   payload,
   { nowMs, fetchImpl }
 ) {
-  // Pre-warm the shared OAuth2 token once so parallel PUTs reuse one exchange.
-  if (firebaseConfig.serviceAccountJson) {
+  const needsSharedServiceAccountToken =
+    Boolean(firebaseConfig.serviceAccountJson) &&
+    targets.some((target) => !target.accessToken && !target.tokenError);
+
+  // Pre-warm the shared OAuth2 token once if any target relies on the fallback service account.
+  if (needsSharedServiceAccountToken) {
     await getServiceAccountAccessToken(firebaseConfig.serviceAccountJson, {
       nowMs,
       fetchImpl,
@@ -190,16 +222,21 @@ async function fanOutPayloadToTargets(
   }
 
   const settled = await Promise.allSettled(
-    targets.map((target) =>
-      replaceEarthquakesInFirebase(
+    targets.map(async (target) => {
+      if (target.tokenError && !target.accessToken) {
+        throw new Error(`Allocator token error: ${target.tokenError}`);
+      }
+
+      return replaceEarthquakesInFirebase(
         {
           ...firebaseConfig,
           databaseUrl: target.databaseUrl,
+          accessToken: target.accessToken || null,
         },
         payload,
         { nowMs, fetchImpl }
-      )
-    )
+      );
+    })
   );
 
   return settled.map((outcome, index) => {
@@ -234,7 +271,10 @@ function buildPartialFailureError(failedTargets) {
 /**
  * Determine which Firebase RTDB authentication mode is configured without exposing secrets.
  */
-export function resolveAuthMode(firebaseConfig) {
+export function resolveAuthMode(firebaseConfig, targets = []) {
+  if (targets.some((target) => Boolean(target?.accessToken))) {
+    return "allocator-oauth2";
+  }
   if (firebaseConfig?.serviceAccountJson) {
     return "service-account";
   }
@@ -281,7 +321,6 @@ export async function runFirebaseSync(
   { nowMs = Date.now(), fetchImpl = fetch } = {}
 ) {
   const config = buildSyncConfig(env);
-  const authMode = resolveAuthMode(config.firebase);
 
   const { earthquakes, cutoffMs } = await fetchRecentEarthquakes(config.turso, {
     nowMs,
@@ -295,6 +334,7 @@ export async function runFirebaseSync(
   });
 
   const targets = await resolveSyncTargets(config, { fetchImpl });
+  const authMode = resolveAuthMode(config.firebase, targets);
   const targetResults = await fanOutPayloadToTargets(
     targets,
     config.firebase,

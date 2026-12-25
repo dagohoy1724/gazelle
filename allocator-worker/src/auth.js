@@ -2,9 +2,16 @@ import { AppError } from "./http.js";
 
 export const GOOGLE_JWKS_URL =
   "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+export const DEFAULT_OAUTH_TOKEN_URI = "https://oauth2.googleapis.com/token";
+export const FIREBASE_DATABASE_SCOPES = [
+  "https://www.googleapis.com/auth/firebase.database",
+  "https://www.googleapis.com/auth/userinfo.email",
+].join(" ");
 export const IDENTITY_TOOLKIT_AUD =
   "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit";
 export const CUSTOM_TOKEN_TTL_SECONDS = 3600;
+const OAUTH_TOKEN_REFRESH_BUFFER_MS = 60_000;
+const OAUTH_ERROR_PREVIEW_LIMIT = 300;
 
 const DEFAULT_CLOCK_SKEW_SECONDS = 5;
 const MIN_JWKS_CACHE_MS = 60_000;
@@ -34,9 +41,14 @@ const RESERVED_CUSTOM_CLAIMS = new Set([
 ]);
 
 const jwksCacheByUrl = new Map();
+const accessTokenCache = new Map();
 
 export function clearJwksCache() {
   jwksCacheByUrl.clear();
+}
+
+export function clearAccessTokenCache() {
+  accessTokenCache.clear();
 }
 
 function base64UrlEncodeBytes(bytes) {
@@ -455,9 +467,27 @@ export function parseProjectServiceAccount(rawJson, expectedProjectId) {
     typeof parsed?.private_key === "string" ? parsed.private_key.trim() : "";
   const projectId =
     typeof parsed?.project_id === "string" ? parsed.project_id.trim() : "";
+  const tokenUri =
+    typeof parsed?.token_uri === "string" && parsed.token_uri.trim()
+      ? parsed.token_uri.trim()
+      : DEFAULT_OAUTH_TOKEN_URI;
 
   if (!clientEmail || !clientEmail.includes("@")) {
     throw new Error("Service account JSON must contain a valid client_email.");
+  }
+
+  let parsedTokenUri;
+  try {
+    parsedTokenUri = new URL(tokenUri);
+  } catch {
+    throw new Error("Service account JSON contains an invalid token_uri.");
+  }
+  const isLocalHttp =
+    parsedTokenUri.protocol === "http:" &&
+    (parsedTokenUri.hostname === "127.0.0.1" ||
+      parsedTokenUri.hostname === "localhost");
+  if (parsedTokenUri.protocol !== "https:" && !isLocalHttp) {
+    throw new Error("Service account token_uri must use https://.");
   }
 
   if (!privateKey || !/BEGIN [A-Z ]*PRIVATE KEY/.test(privateKey)) {
@@ -480,6 +510,7 @@ export function parseProjectServiceAccount(rawJson, expectedProjectId) {
     clientEmail,
     privateKey,
     projectId: projectId || expectedProjectId || null,
+    tokenUri: parsedTokenUri.toString(),
   };
 }
 
@@ -590,4 +621,117 @@ export async function mintFirebaseCustomToken(
     token: `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(signature))}`,
     expiresIn: CUSTOM_TOKEN_TTL_SECONDS,
   };
+}
+
+/**
+ * Exchange a project's service account credential for a short-lived RTDB-scoped
+ * Google OAuth2 access token and cache it in isolate memory.
+ * Never returns private key material.
+ */
+export async function getProjectAccessToken(
+  serviceAccount,
+  { nowMs = Date.now(), fetchImpl = fetch } = {}
+) {
+  const tokenUri = serviceAccount.tokenUri || DEFAULT_OAUTH_TOKEN_URI;
+  const cacheKey = `${serviceAccount.projectId ?? ""}|${serviceAccount.clientEmail}|${tokenUri}`;
+  const cached = accessTokenCache.get(cacheKey);
+  if (cached && nowMs < cached.expiresAtMs - OAUTH_TOKEN_REFRESH_BUFFER_MS) {
+    const remainingSeconds = Math.max(
+      1,
+      Math.floor((cached.expiresAtMs - nowMs) / 1000)
+    );
+    return {
+      accessToken: cached.accessToken,
+      expiresIn: remainingSeconds,
+    };
+  }
+
+  const iat = Math.floor(nowMs / 1000);
+  const exp = iat + CUSTOM_TOKEN_TTL_SECONDS;
+  const headerSegment = base64UrlEncodeJson({ alg: "RS256", typ: "JWT" });
+  const payloadSegment = base64UrlEncodeJson({
+    iss: serviceAccount.clientEmail,
+    scope: FIREBASE_DATABASE_SCOPES,
+    aud: tokenUri,
+    iat,
+    exp,
+  });
+  const signingInput = `${headerSegment}.${payloadSegment}`;
+
+  let key;
+  try {
+    key = await crypto.subtle.importKey(
+      "pkcs8",
+      pemToPkcs8Buffer(serviceAccount.privateKey),
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+  } catch {
+    throw new AppError(
+      503,
+      "PROJECT_CREDENTIALS_UNAVAILABLE",
+      `Unable to import private key for project '${serviceAccount.projectId ?? "unknown"}'.`
+    );
+  }
+
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    new TextEncoder().encode(signingInput)
+  );
+  const assertion = `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(signature))}`;
+
+  const body = new URLSearchParams({
+    grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+    assertion,
+  });
+
+  const response = await fetchImpl(tokenUri, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body.toString(),
+  });
+
+  if (!response.ok) {
+    const detail = (await response.text())
+      .trim()
+      .slice(0, OAUTH_ERROR_PREVIEW_LIMIT);
+    throw new AppError(
+      502,
+      "OAUTH_TOKEN_EXCHANGE_FAILED",
+      `Google OAuth2 token exchange failed (${response.status}) for project '${serviceAccount.projectId ?? "unknown"}': ${detail}`
+    );
+  }
+
+  let tokenData;
+  try {
+    tokenData = await response.json();
+  } catch {
+    throw new AppError(
+      502,
+      "OAUTH_TOKEN_EXCHANGE_FAILED",
+      `Google OAuth2 token response was not valid JSON for project '${serviceAccount.projectId ?? "unknown"}'.`
+    );
+  }
+
+  const accessToken =
+    typeof tokenData?.access_token === "string"
+      ? tokenData.access_token.trim()
+      : "";
+  if (!accessToken) {
+    throw new AppError(
+      502,
+      "OAUTH_TOKEN_EXCHANGE_FAILED",
+      `Google OAuth2 token response was missing access_token for project '${serviceAccount.projectId ?? "unknown"}'.`
+    );
+  }
+
+  const expiresIn = Number(tokenData.expires_in) || CUSTOM_TOKEN_TTL_SECONDS;
+  accessTokenCache.set(cacheKey, {
+    accessToken,
+    expiresAtMs: nowMs + expiresIn * 1000,
+  });
+
+  return { accessToken, expiresIn };
 }
