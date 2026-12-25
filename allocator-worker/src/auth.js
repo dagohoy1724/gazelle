@@ -152,21 +152,43 @@ export async function timingSafeEqualStrings(a, b) {
   return diff === 0;
 }
 
-export async function requireAdminAuth(request, env) {
-  const configuredKey = env?.ADMIN_API_KEY?.trim();
+async function requireConfiguredBearerSecret(
+  request,
+  env,
+  { secretName, notConfiguredCode, invalidCode, label }
+) {
+  const configuredKey = env?.[secretName]?.trim();
   if (!configuredKey) {
     throw new AppError(
       503,
-      "ADMIN_AUTH_NOT_CONFIGURED",
-      "Admin authentication secret is not configured."
+      notConfiguredCode,
+      `${label} secret is not configured.`
     );
   }
 
   const presentedKey = extractBearerToken(request);
   const matches = await timingSafeEqualStrings(presentedKey, configuredKey);
   if (!matches) {
-    throw new AppError(401, "INVALID_ADMIN_TOKEN", "Invalid admin API key.");
+    throw new AppError(401, invalidCode, `Invalid ${label.toLowerCase()}.`);
   }
+}
+
+export async function requireAdminAuth(request, env) {
+  return requireConfiguredBearerSecret(request, env, {
+    secretName: "ADMIN_API_KEY",
+    notConfiguredCode: "ADMIN_AUTH_NOT_CONFIGURED",
+    invalidCode: "INVALID_ADMIN_TOKEN",
+    label: "Admin API key",
+  });
+}
+
+export async function requireSyncAuth(request, env) {
+  return requireConfiguredBearerSecret(request, env, {
+    secretName: "SYNC_API_KEY",
+    notConfiguredCode: "SYNC_AUTH_NOT_CONFIGURED",
+    invalidCode: "INVALID_SYNC_TOKEN",
+    label: "Sync API key",
+  });
 }
 
 function parseCacheControlMaxAgeMs(cacheControlHeader) {

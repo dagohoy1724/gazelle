@@ -15,6 +15,7 @@ import {
 
 const CENTRAL_PROJECT_ID = "gazelle-6c0d4";
 const ADMIN_API_KEY = "test-admin-secret-token";
+const SYNC_API_KEY = "test-sync-secret-token";
 const NOW_MS = Date.UTC(2026, 11, 25, 6, 30, 0);
 const NOW_SEC = Math.floor(NOW_MS / 1000);
 
@@ -31,6 +32,7 @@ function makeTestHarness() {
     DB: db,
     CENTRAL_FIREBASE_PROJECT_ID: CENTRAL_PROJECT_ID,
     ADMIN_API_KEY,
+    SYNC_API_KEY,
     DEFAULT_MAX_CAPACITY: "2",
     ALLOWED_ORIGINS: "https://admin.example.com",
     [toServiceAccountSecretName("shard-alpha")]: makeServiceAccountJson(
@@ -254,5 +256,104 @@ test("HTTP router enforces auth, method, content-type, payload size, encoding, a
     env
   );
   assert.equal(deniedCors.headers.get("Access-Control-Allow-Origin"), null);
+  db.close();
+});
+
+test("GET /v1/sync/targets enforces SYNC_API_KEY, exposes zero secrets, and includes occupied disabled shards", async () => {
+  const { db, env, handle, makeUserToken } = makeTestHarness();
+  const registerRes = await handle(
+    new Request("https://allocator.example.com/v1/admin/projects/register", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ADMIN_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projects: [
+          {
+            project_id: "shard-alpha",
+            database_url: "https://shard-alpha-default-rtdb.asia-southeast1.firebasedatabase.app",
+            api_key: "must-not-leak-in-sync-targets",
+          },
+          {
+            project_id: "shard-beta",
+            database_url: "https://shard-beta-default-rtdb.asia-southeast1.firebasedatabase.app",
+          },
+          {
+            project_id: "shard-empty-disabled",
+            database_url: "https://shard-empty-disabled-default-rtdb.asia-southeast1.firebasedatabase.app",
+            status: "disabled",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  assert.equal(registerRes.status, 200);
+
+  // Assign one user (lands on shard-alpha), then disable shard-alpha.
+  const token = await makeUserToken("sticky-sync-user");
+  const allocRes = await handle(
+    new Request("https://allocator.example.com/v1/allocations", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    }),
+    env
+  );
+  assert.equal(allocRes.status, 201);
+  const { project_id: assignedProjectId } = await allocRes.json();
+
+  await handle(
+    new Request(`https://allocator.example.com/v1/admin/projects/${assignedProjectId}/disable`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ADMIN_API_KEY}` },
+    }),
+    env
+  );
+
+  // ADMIN_API_KEY must be rejected on sync route.
+  const adminRejected = await handle(
+    new Request("https://allocator.example.com/v1/sync/targets", {
+      headers: { Authorization: `Bearer ${ADMIN_API_KEY}` },
+    }),
+    env
+  );
+  assert.equal(adminRejected.status, 401);
+
+  const syncRes = await handle(
+    new Request("https://allocator.example.com/v1/sync/targets", {
+      headers: { Authorization: `Bearer ${SYNC_API_KEY}` },
+    }),
+    env
+  );
+  assert.equal(syncRes.status, 200);
+  const syncText = await syncRes.text();
+  assert.equal(syncText.includes("must-not-leak-in-sync-targets"), false);
+  assert.equal(syncText.includes("FIREBASE_SA_"), false);
+  assert.equal(syncText.includes("PRIVATE KEY"), false);
+
+  const syncBody = JSON.parse(syncText);
+  assert.deepEqual(
+    syncBody.targets.map((t) => t.project_id),
+    ["shard-alpha", "shard-beta"]
+  );
+  assert.deepEqual(Object.keys(syncBody.targets[0]).sort(), [
+    "assigned_count",
+    "database_url",
+    "project_id",
+    "status",
+  ]);
+
+  const allRes = await handle(
+    new Request("https://allocator.example.com/v1/sync/targets?include_all=true", {
+      headers: { Authorization: `Bearer ${SYNC_API_KEY}` },
+    }),
+    env
+  );
+  const allBody = await allRes.json();
+  assert.deepEqual(
+    allBody.targets.map((t) => t.project_id),
+    ["shard-alpha", "shard-beta", "shard-empty-disabled"]
+  );
   db.close();
 });

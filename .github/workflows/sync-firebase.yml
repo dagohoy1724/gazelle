@@ -45,6 +45,8 @@ jobs:
         env:
           TURSO_DATABASE_URL: ${{ vars.TURSO_DATABASE_URL || secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          ALLOCATOR_SYNC_URL: ${{ vars.ALLOCATOR_SYNC_URL || secrets.ALLOCATOR_SYNC_URL }}
+          ALLOCATOR_SYNC_API_KEY: ${{ secrets.ALLOCATOR_SYNC_API_KEY }}
           FIREBASE_DATABASE_URL: ${{ vars.FIREBASE_DATABASE_URL || secrets.FIREBASE_DATABASE_URL || 'https://gazelle-6c0d4-default-rtdb.asia-southeast1.firebasedatabase.app/' }}
           FIREBASE_DB_PATH: ${{ inputs.db_path || vars.FIREBASE_DB_PATH || '/earthquakes' }}
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}

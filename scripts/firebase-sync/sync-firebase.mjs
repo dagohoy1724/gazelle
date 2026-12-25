@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 
 import {
   buildEarthquakesPayload,
+  getServiceAccountAccessToken,
   replaceEarthquakesInFirebase,
 } from "./firebase.mjs";
 import {
@@ -12,9 +13,34 @@ import {
 
 const DEFAULT_DB_PATH = "/earthquakes";
 const DEFAULT_LOOKBACK_HOURS = 24;
+const ERROR_PREVIEW_LIMIT = 300;
+
+function isLoopbackHost(hostname) {
+  return hostname === "127.0.0.1" || hostname === "localhost";
+}
+
+function validateHttpUrl(rawUrl, label, { allowInsecureLocalHttp = true } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid ${label} '${rawUrl}'.`);
+  }
+
+  const isLocalHttp =
+    allowInsecureLocalHttp &&
+    parsed.protocol === "http:" &&
+    isLoopbackHost(parsed.hostname);
+
+  if (parsed.protocol !== "https:" && !isLocalHttp) {
+    throw new Error(`Unsupported ${label} '${rawUrl}'. Must use https://.`);
+  }
+
+  return parsed.toString();
+}
 
 /**
- * Validate required environment variables and extract Turso & Firebase configuration.
+ * Validate required environment variables and extract Turso, Allocator discovery, & Firebase configuration.
  */
 export function buildSyncConfig(env) {
   const tursoDatabaseUrl = env?.TURSO_DATABASE_URL?.trim();
@@ -23,9 +49,23 @@ export function buildSyncConfig(env) {
   }
   normalizeTursoPipelineUrl(tursoDatabaseUrl);
 
-  const firebaseDatabaseUrl = env?.FIREBASE_DATABASE_URL?.trim();
-  if (!firebaseDatabaseUrl) {
-    throw new Error("Missing required FIREBASE_DATABASE_URL binding.");
+  const allocatorSyncUrlRaw = env?.ALLOCATOR_SYNC_URL?.trim() || "";
+  const allocatorSyncApiKey = env?.ALLOCATOR_SYNC_API_KEY?.trim() || "";
+  const firebaseDatabaseUrl = env?.FIREBASE_DATABASE_URL?.trim() || "";
+
+  let allocator = null;
+  if (allocatorSyncUrlRaw) {
+    const syncUrl = validateHttpUrl(allocatorSyncUrlRaw, "ALLOCATOR_SYNC_URL");
+    if (!allocatorSyncApiKey) {
+      throw new Error(
+        "Missing required ALLOCATOR_SYNC_API_KEY when ALLOCATOR_SYNC_URL is set."
+      );
+    }
+    allocator = { syncUrl, apiKey: allocatorSyncApiKey };
+  } else if (!firebaseDatabaseUrl) {
+    throw new Error(
+      "Missing required ALLOCATOR_SYNC_URL or FIREBASE_DATABASE_URL binding."
+    );
   }
 
   const rawLookback = env?.LOOKBACK_HOURS;
@@ -48,8 +88,9 @@ export function buildSyncConfig(env) {
       databaseUrl: tursoDatabaseUrl,
       authToken: env?.TURSO_AUTH_TOKEN?.trim() || null,
     },
+    allocator,
     firebase: {
-      databaseUrl: firebaseDatabaseUrl,
+      databaseUrl: firebaseDatabaseUrl || null,
       dbPath: env?.FIREBASE_DB_PATH?.trim() || DEFAULT_DB_PATH,
       serviceAccountJson: env?.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() || null,
       databaseSecret:
@@ -61,35 +102,133 @@ export function buildSyncConfig(env) {
 }
 
 /**
- * Fetch earthquakes from the lookback window in Turso and replace the Firebase RTDB snapshot.
+ * Fetch non-secret RTDB target URLs from the allocator Worker.
  */
-export async function syncEarthquakes(
-  env,
-  { nowMs = Date.now(), fetchImpl = fetch } = {}
+export async function fetchSyncTargets(
+  allocatorConfig,
+  { fetchImpl = fetch } = {}
 ) {
-  const config = buildSyncConfig(env);
-  const { earthquakes, cutoffMs } = await fetchRecentEarthquakes(config.turso, {
-    nowMs,
-    lookbackHours: config.lookbackHours,
-    fetchImpl,
+  const response = await fetchImpl(allocatorConfig.syncUrl, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${allocatorConfig.apiKey}`,
+    },
   });
 
-  const payload = buildEarthquakesPayload(earthquakes, {
-    nowMs,
-    lookbackHours: config.lookbackHours,
-  });
+  if (!response.ok) {
+    const detail = (await response.text()).trim().slice(0, ERROR_PREVIEW_LIMIT);
+    throw new Error(
+      `Allocator sync targets request failed (${response.status}): ${detail}`
+    );
+  }
 
-  await replaceEarthquakesInFirebase(config.firebase, payload, {
-    nowMs,
-    fetchImpl,
-  });
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error("Allocator sync targets response was not valid JSON.");
+  }
 
-  return {
-    count: earthquakes.length,
-    cutoffMs,
-    updatedAtIso: payload.updated_at_iso,
-    path: config.firebase.dbPath,
-  };
+  if (!Array.isArray(data?.targets) || data.targets.length === 0) {
+    throw new Error("Allocator sync targets response contained no targets.");
+  }
+
+  const seenProjectIds = new Set();
+  const targets = [];
+  for (const item of data.targets) {
+    const projectId =
+      typeof item?.project_id === "string" ? item.project_id.trim() : "";
+    const databaseUrlRaw =
+      typeof item?.database_url === "string" ? item.database_url.trim() : "";
+
+    if (!projectId || !databaseUrlRaw) {
+      throw new Error(
+        "Each allocator sync target must include non-empty project_id and database_url."
+      );
+    }
+    if (seenProjectIds.has(projectId)) {
+      throw new Error(
+        `Allocator sync targets response contained duplicate project_id '${projectId}'.`
+      );
+    }
+    seenProjectIds.add(projectId);
+
+    targets.push({
+      projectId,
+      databaseUrl: validateHttpUrl(databaseUrlRaw, `database_url for '${projectId}'`),
+    });
+  }
+
+  return targets;
+}
+
+async function resolveSyncTargets(config, { fetchImpl }) {
+  if (config.allocator) {
+    return fetchSyncTargets(config.allocator, { fetchImpl });
+  }
+  return [
+    {
+      projectId: "default",
+      databaseUrl: config.firebase.databaseUrl,
+    },
+  ];
+}
+
+async function fanOutPayloadToTargets(
+  targets,
+  firebaseConfig,
+  payload,
+  { nowMs, fetchImpl }
+) {
+  // Pre-warm the shared OAuth2 token once so parallel PUTs reuse one exchange.
+  if (firebaseConfig.serviceAccountJson) {
+    await getServiceAccountAccessToken(firebaseConfig.serviceAccountJson, {
+      nowMs,
+      fetchImpl,
+    });
+  }
+
+  const settled = await Promise.allSettled(
+    targets.map((target) =>
+      replaceEarthquakesInFirebase(
+        {
+          ...firebaseConfig,
+          databaseUrl: target.databaseUrl,
+        },
+        payload,
+        { nowMs, fetchImpl }
+      )
+    )
+  );
+
+  return settled.map((outcome, index) => {
+    const target = targets[index];
+    if (outcome.status === "fulfilled") {
+      return {
+        projectId: target.projectId,
+        databaseUrl: target.databaseUrl,
+        ok: true,
+      };
+    }
+    const reason =
+      outcome.reason instanceof Error
+        ? outcome.reason.message
+        : String(outcome.reason);
+    return {
+      projectId: target.projectId,
+      databaseUrl: target.databaseUrl,
+      ok: false,
+      error: reason,
+    };
+  });
+}
+
+function buildPartialFailureError(failedTargets) {
+  const summary = failedTargets
+    .map((target) => `${target.projectId}: ${target.error}`)
+    .join("; ");
+  return new Error(`One or more Firebase RTDB syncs failed: ${summary}`);
 }
 
 /**
@@ -118,11 +257,24 @@ export function formatMarkdownSummary({ result, lookbackHours, authMode }) {
     `- **Updated at:** \`${result.updatedAtIso}\``,
     `- **Auth mode:** \`${authMode}\``,
   ];
+
+  if (Array.isArray(result.targets) && result.targets.length > 0) {
+    lines.push(
+      `- **Targets succeeded:** ${result.succeededCount}/${result.targets.length}`
+    );
+    lines.push("", "| Project ID | Status | Detail |", "| --- | --- | --- |");
+    for (const target of result.targets) {
+      const status = target.ok ? "ok" : "failed";
+      const detail = target.ok ? `\`${target.databaseUrl}\`` : target.error.replaceAll("|", "\\|");
+      lines.push(`| \`${target.projectId}\` | \`${status}\` | ${detail} |`);
+    }
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
 /**
- * Execute one Turso-to-Firebase RTDB sync and return result plus summary markdown.
+ * Execute one Turso-to-Firebase RTDB sync across all resolved targets and return summary details.
  */
 export async function runFirebaseSync(
   env,
@@ -130,12 +282,42 @@ export async function runFirebaseSync(
 ) {
   const config = buildSyncConfig(env);
   const authMode = resolveAuthMode(config.firebase);
-  const result = await syncEarthquakes(env, { nowMs, fetchImpl });
+
+  const { earthquakes, cutoffMs } = await fetchRecentEarthquakes(config.turso, {
+    nowMs,
+    lookbackHours: config.lookbackHours,
+    fetchImpl,
+  });
+
+  const payload = buildEarthquakesPayload(earthquakes, {
+    nowMs,
+    lookbackHours: config.lookbackHours,
+  });
+
+  const targets = await resolveSyncTargets(config, { fetchImpl });
+  const targetResults = await fanOutPayloadToTargets(
+    targets,
+    config.firebase,
+    payload,
+    { nowMs, fetchImpl }
+  );
+  const failedTargets = targetResults.filter((target) => !target.ok);
+
+  const result = {
+    count: earthquakes.length,
+    cutoffMs,
+    updatedAtIso: payload.updated_at_iso,
+    path: config.firebase.dbPath,
+    targets: targetResults,
+    succeededCount: targetResults.length - failedTargets.length,
+    failedCount: failedTargets.length,
+  };
 
   return {
     result,
     authMode,
     lookbackHours: config.lookbackHours,
+    failedTargets,
     summaryMarkdown: formatMarkdownSummary({
       result,
       lookbackHours: config.lookbackHours,
@@ -144,13 +326,34 @@ export async function runFirebaseSync(
   };
 }
 
+/**
+ * Fetch earthquakes from Turso and replace the snapshot on all configured Firebase RTDB instances.
+ */
+export async function syncEarthquakes(
+  env,
+  { nowMs = Date.now(), fetchImpl = fetch } = {}
+) {
+  const { result, failedTargets } = await runFirebaseSync(env, {
+    nowMs,
+    fetchImpl,
+  });
+  if (failedTargets.length > 0) {
+    throw buildPartialFailureError(failedTargets);
+  }
+  return result;
+}
+
 async function main() {
-  const { summaryMarkdown } = await runFirebaseSync(process.env);
+  const { summaryMarkdown, failedTargets } = await runFirebaseSync(process.env);
   process.stdout.write(summaryMarkdown);
 
   const summaryPath = process.env.GITHUB_STEP_SUMMARY?.trim() || null;
   if (summaryPath) {
     appendFileSync(summaryPath, summaryMarkdown, "utf8");
+  }
+
+  if (failedTargets.length > 0) {
+    throw buildPartialFailureError(failedTargets);
   }
 }
 

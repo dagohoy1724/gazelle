@@ -2,6 +2,9 @@
 # Admin bearer token protecting /v1/admin/* endpoints (generate with: openssl rand -hex 32)
 ADMIN_API_KEY=replace-with-strong-random-token
 
+# Separate least-privilege bearer token protecting read-only GET /v1/sync/targets
+SYNC_API_KEY=replace-with-separate-strong-random-token
+
 # One Firebase Admin SDK service account JSON secret per registered PROJECT_ID.
 # Naming convention: FIREBASE_SA_ + PROJECT_ID.toUpperCase().replaceAll("-", "_")
 # Example for project_id "gazelle-shard-1":

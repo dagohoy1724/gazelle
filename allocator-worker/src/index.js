@@ -1,6 +1,7 @@
 import {
   extractBearerToken,
   requireAdminAuth,
+  requireSyncAuth,
   verifyFirebaseIdToken,
 } from "./auth.js";
 import { allocateWithCustomToken, findExistingAssignment, formatPublicAssignment } from "./allocation.js";
@@ -20,6 +21,7 @@ import {
   getAssignmentByUid,
   getProject,
   listProjects,
+  listSyncTargets,
   recordProjectHealth,
   registerProjects,
   setProjectStatus,
@@ -58,6 +60,9 @@ function matchPath(pathname) {
   }
   if (pathname === "/v1/allocations/me") {
     return { route: "allocation_me", allowedMethods: ["GET"] };
+  }
+  if (pathname === "/v1/sync/targets") {
+    return { route: "sync_targets", allowedMethods: ["GET"] };
   }
   if (pathname === "/v1/admin/projects/register") {
     return { route: "admin_register_projects", allowedMethods: ["POST"] };
@@ -145,6 +150,15 @@ async function routeRequest(request, env, matched, url, options, context) {
     }
     context.projectId = existing.project_id;
     return { status: 200, data: formatPublicAssignment(existing) };
+  }
+
+  if (route === "sync_targets") {
+    await requireSyncAuth(request, env);
+    const db = requireDatabase(env);
+    const includeAll =
+      url.searchParams.get("include_all")?.trim().toLowerCase() === "true";
+    const data = await listSyncTargets(db, { includeAll });
+    return { status: 200, data };
   }
 
   // All remaining routes require admin authentication.

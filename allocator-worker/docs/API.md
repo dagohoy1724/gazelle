@@ -23,6 +23,7 @@ All responses return JSON with `Cache-Control: no-store`, `X-Content-Type-Option
 | --- | --- | --- |
 | Public health | None | Unauthenticated D1 ping |
 | User allocation (`/v1/allocations*`) | `Authorization: Bearer <firebase_id_token>` | RS256 verified against Google JWKS (`https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com`), `iss`, `aud`, `exp`, `iat`, `auth_time`, and `sub` validated for `CENTRAL_FIREBASE_PROJECT_ID` |
+| Sync target discovery (`/v1/sync/targets`) | `Authorization: Bearer <SYNC_API_KEY>` | Constant-time SHA-256 comparison against least-privilege Worker secret `SYNC_API_KEY` (fails closed with `503` if unset); returns non-secret target URLs only |
 | Admin management (`/v1/admin/*`) | `Authorization: Bearer <ADMIN_API_KEY>` | Constant-time SHA-256 comparison against Worker secret `ADMIN_API_KEY` (fails closed with `503` if unset) |
 
 ---
@@ -79,6 +80,36 @@ Existing assignments are sticky and never automatically rebalanced, even if the 
 ### `GET /v1/allocations/me`
 
 Read-only lookup for the authenticated user's current assignment (does not allocate and does not mint a custom token). Returns `200` with assignment metadata + `firebase_config`, or `404 ASSIGNMENT_NOT_FOUND`.
+
+---
+
+## Sync Discovery Endpoint
+
+Requires `Authorization: Bearer <SYNC_API_KEY>` (separate from `ADMIN_API_KEY`). Never exposes secrets or private keys.
+
+### `GET /v1/sync/targets`
+
+Returns RTDB instances that should receive synced data. By default includes every project where `status = 'active' OR assigned_count > 0`, so `disabled` or `maintenance` shards with sticky users continue receiving fresh data. Pass `?include_all=true` to include empty non-active projects.
+
+**Response `200`:**
+```json
+{
+  "targets": [
+    {
+      "project_id": "gazelle-6c0d4",
+      "database_url": "https://gazelle-6c0d4-default-rtdb.asia-southeast1.firebasedatabase.app",
+      "status": "active",
+      "assigned_count": 2
+    },
+    {
+      "project_id": "gazelle2-5ad1a",
+      "database_url": "https://gazelle2-5ad1a-default-rtdb.asia-southeast1.firebasedatabase.app",
+      "status": "active",
+      "assigned_count": 2
+    }
+  ]
+}
+```
 
 ---
 

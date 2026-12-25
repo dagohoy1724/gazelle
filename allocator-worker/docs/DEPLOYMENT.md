@@ -11,8 +11,8 @@
 
 1. **Cloudflare Secret Limits:** Individual Worker secrets are capped at **5 KB** (a Firebase service account JSON is ~2.3 KB), and Workers allow **64** secrets on Free / **128** on Paid. Plan on migrating to envelope-encrypted credentials in D1 if you grow past ~60 (Free) / ~120 (Paid) projects.
 2. **Revocation vs. Cost:** ID tokens are verified locally via Google's public JWKS (`RS256`). This eliminates external Auth API calls and latency, but a recently disabled/revoked user's ID token remains accepted until it expires (up to 1 hour).
-3. **Shared Data Replication:** If all shards serve the same earthquake feed (rather than per-user isolated data), your writer (e.g. `sync-firebase.yml`) must replicate data to every registered shard's RTDB URL.
-4. **Target Firebase Project Setup:** Every shard Firebase project must have **Firebase Authentication** enabled (Identity Toolkit active) and a **Realtime Database** created, with security rules requiring `auth != null`.
+3. **Shared Data Replication:** `scripts/firebase-sync/sync-firebase.mjs` discovers all active and user-occupied shard URLs via `GET /v1/sync/targets` (protected by `SYNC_API_KEY`) and writes using a single dedicated sync-only service account (`FIREBASE_SERVICE_ACCOUNT_JSON` in GitHub Secrets) granted `roles/firebasedatabase.admin` on each shard project in GCP IAM.
+4. **Target Firebase Project Setup:** Every shard Firebase project must have **Firebase Authentication** enabled (Identity Toolkit active), a **Realtime Database** created with security rules requiring `auth != null`, and `roles/firebasedatabase.admin` granted to the dedicated sync service account email.
 
 ---
 

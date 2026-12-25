@@ -429,6 +429,27 @@ export async function listProjects(db, env, { statusFilter = null } = {}) {
   return { summary, projects };
 }
 
+export async function listSyncTargets(db, { includeAll = false } = {}) {
+  const sql = includeAll
+    ? `SELECT project_id, database_url, status, assigned_count
+       FROM firebase_projects
+       ORDER BY project_id ASC`
+    : `SELECT project_id, database_url, status, assigned_count
+       FROM firebase_projects
+       WHERE status = 'active' OR assigned_count > 0
+       ORDER BY project_id ASC`;
+
+  const { results } = await db.prepare(sql).all();
+  const targets = (results || []).map((row) => ({
+    project_id: row.project_id,
+    database_url: row.database_url,
+    status: row.status,
+    assigned_count: Number(row.assigned_count),
+  }));
+
+  return { targets };
+}
+
 export async function getProject(db, env, rawProjectId) {
   const projectId = validateProjectId(rawProjectId);
   const row = await db

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { clearTokenCache } from "../firebase.mjs";
 import {
   buildSyncConfig,
+  fetchSyncTargets,
   formatMarkdownSummary,
   resolveAuthMode,
   syncEarthquakes,
@@ -52,8 +53,30 @@ test("buildSyncConfig validates required bindings and lookback hours", () => {
     /TURSO_DATABASE_URL/
   );
   assert.throws(
-    () => buildSyncConfig({ ...BASE_ENV, FIREBASE_DATABASE_URL: "" }),
-    /FIREBASE_DATABASE_URL/
+    () =>
+      buildSyncConfig({
+        ...BASE_ENV,
+        FIREBASE_DATABASE_URL: "",
+        ALLOCATOR_SYNC_URL: "",
+      }),
+    /ALLOCATOR_SYNC_URL or FIREBASE_DATABASE_URL/
+  );
+  assert.throws(
+    () =>
+      buildSyncConfig({
+        ...BASE_ENV,
+        ALLOCATOR_SYNC_URL: "https://allocator.example.com/v1/sync/targets",
+      }),
+    /ALLOCATOR_SYNC_API_KEY/
+  );
+  assert.throws(
+    () =>
+      buildSyncConfig({
+        ...BASE_ENV,
+        ALLOCATOR_SYNC_URL: "http://remote.example.com/v1/sync/targets",
+        ALLOCATOR_SYNC_API_KEY: "sync_key",
+      }),
+    /Must use https:\/\//
   );
   assert.throws(
     () => buildSyncConfig({ ...BASE_ENV, LOOKBACK_HOURS: "0" }),
@@ -362,6 +385,229 @@ test("CLI closed-loop integration: signs service-account JWT, syncs Turso to Fir
     assert.equal(failRun.code, 1);
     assert.match(failRun.stderr, /503/);
     assert.equal(firebasePutCount, 1);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("fetchSyncTargets validates auth header, non-empty response, and rejects duplicate project_ids", async () => {
+  let capturedAuth = null;
+  const targets = await fetchSyncTargets(
+    {
+      syncUrl: "https://allocator.example.com/v1/sync/targets",
+      apiKey: "sync_secret_key",
+    },
+    {
+      fetchImpl: async (_url, init) => {
+        capturedAuth = init.headers.Authorization;
+        return new Response(
+          JSON.stringify({
+            targets: [
+              {
+                project_id: "gazelle-6c0d4",
+                database_url: "https://gazelle-6c0d4-default-rtdb.asia-southeast1.firebasedatabase.app",
+              },
+              {
+                project_id: "gazelle2-5ad1a",
+                database_url: "https://gazelle2-5ad1a-default-rtdb.asia-southeast1.firebasedatabase.app",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      },
+    }
+  );
+  assert.equal(capturedAuth, "Bearer sync_secret_key");
+  assert.equal(targets.length, 2);
+
+  await assert.rejects(
+    () =>
+      fetchSyncTargets(
+        {
+          syncUrl: "https://allocator.example.com/v1/sync/targets",
+          apiKey: "sync_secret_key",
+        },
+        {
+          fetchImpl: async () => new Response(JSON.stringify({ targets: [] }), { status: 200 }),
+        }
+      ),
+    /no targets/
+  );
+
+  await assert.rejects(
+    () =>
+      fetchSyncTargets(
+        {
+          syncUrl: "https://allocator.example.com/v1/sync/targets",
+          apiKey: "sync_secret_key",
+        },
+        {
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                targets: [
+                  { project_id: "dup", database_url: "https://a.firebaseio.com" },
+                  { project_id: "dup", database_url: "https://b.firebaseio.com" },
+                ],
+              }),
+              { status: 200 }
+            ),
+        }
+      ),
+    /duplicate project_id/
+  );
+});
+
+test("CLI multi-target sync discovers shards from allocator, exchanges OAuth2 token once, and writes summary on partial failure", async () => {
+  clearTokenCache();
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+
+  const nowMs = Date.now();
+  let tokenRequestCount = 0;
+  let failSecondShard = false;
+  const puts = new Map();
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(chunk);
+    }
+    const rawBody = Buffer.concat(chunks).toString("utf8");
+    const reqUrl = new URL(req.url, "http://127.0.0.1");
+
+    if (req.method === "POST" && reqUrl.pathname === "/v2/pipeline") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                type: "execute",
+                result: {
+                  cols: [{ name: "id" }, { name: "magnitude" }, { name: "time_ms" }],
+                  rows: [
+                    [
+                      { type: "text", value: "eq-multi-1" },
+                      { type: "float", value: 4.9 },
+                      { type: "integer", value: String(nowMs - 60_000) },
+                    ],
+                  ],
+                },
+              },
+            },
+            { type: "ok", response: { type: "close" } },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (req.method === "GET" && reqUrl.pathname === "/v1/sync/targets") {
+      assert.equal(req.headers.authorization, "Bearer sync_tok_test");
+      const base = `http://127.0.0.1:${server.address().port}`;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          targets: [
+            { project_id: "gazelle-6c0d4", database_url: `${base}/shard-1` },
+            { project_id: "gazelle2-5ad1a", database_url: `${base}/shard-2` },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && reqUrl.pathname === "/token") {
+      tokenRequestCount += 1;
+      const params = new URLSearchParams(rawBody);
+      const [headerB64, claimsB64, sigB64] = params.get("assertion").split(".");
+      assert.equal(
+        verifySignature(
+          "RSA-SHA256",
+          Buffer.from(`${headerB64}.${claimsB64}`),
+          publicKey,
+          Buffer.from(sigB64, "base64url")
+        ),
+        true
+      );
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ access_token: "ya29.shared_sync_tok", expires_in: 3600 }));
+      return;
+    }
+
+    if (req.method === "PUT" && reqUrl.pathname.endsWith("/earthquakes.json")) {
+      assert.equal(req.headers.authorization, "Bearer ya29.shared_sync_tok");
+      if (failSecondShard && reqUrl.pathname.startsWith("/shard-2/")) {
+        res.writeHead(403);
+        res.end("Permission denied");
+        return;
+      }
+      puts.set(reqUrl.pathname, JSON.parse(rawBody));
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("Not Found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const tempDir = mkdtempSync(join(tmpdir(), "gazelle-multi-sync-"));
+  const summaryPath = join(tempDir, "summary.md");
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const serviceAccountJson = JSON.stringify({
+    client_email: "rtdb-sync@gazelle-6c0d4.iam.gserviceaccount.com",
+    private_key: privateKey,
+    token_uri: `${baseUrl}/token`,
+  });
+
+  try {
+    const okRun = await runCli({
+      TURSO_DATABASE_URL: baseUrl,
+      TURSO_AUTH_TOKEN: "turso_tok",
+      ALLOCATOR_SYNC_URL: `${baseUrl}/v1/sync/targets`,
+      ALLOCATOR_SYNC_API_KEY: "sync_tok_test",
+      FIREBASE_SERVICE_ACCOUNT_JSON: serviceAccountJson,
+      GITHUB_STEP_SUMMARY: summaryPath,
+    });
+
+    assert.equal(okRun.code, 0, okRun.stderr);
+    assert.equal(tokenRequestCount, 1);
+    assert.deepEqual([...puts.keys()].sort(), [
+      "/shard-1/earthquakes.json",
+      "/shard-2/earthquakes.json",
+    ]);
+    assert.match(readFileSync(summaryPath, "utf8"), /\*\*Targets succeeded:\*\* 2\/2/);
+
+    // Partial failure: shard-1 still gets updated, summary is still written, exit code is 1.
+    puts.clear();
+    failSecondShard = true;
+    const partialSummaryPath = join(tempDir, "partial-summary.md");
+    const partialRun = await runCli({
+      TURSO_DATABASE_URL: baseUrl,
+      TURSO_AUTH_TOKEN: "turso_tok",
+      ALLOCATOR_SYNC_URL: `${baseUrl}/v1/sync/targets`,
+      ALLOCATOR_SYNC_API_KEY: "sync_tok_test",
+      FIREBASE_SERVICE_ACCOUNT_JSON: serviceAccountJson,
+      GITHUB_STEP_SUMMARY: partialSummaryPath,
+    });
+
+    assert.equal(partialRun.code, 1);
+    assert.deepEqual([...puts.keys()], ["/shard-1/earthquakes.json"]);
+    assert.match(partialRun.stderr, /gazelle2-5ad1a.*403/);
+    const partialSummary = readFileSync(partialSummaryPath, "utf8");
+    assert.match(partialSummary, /\*\*Targets succeeded:\*\* 1\/2/);
+    assert.match(partialSummary, /\| `gazelle2-5ad1a` \| `failed` \|/);
+    assert.doesNotMatch(partialRun.stdout + partialRun.stderr + partialSummary, /sync_tok_test/);
+    assert.doesNotMatch(partialRun.stdout + partialRun.stderr + partialSummary, /ya29\.shared_sync_tok/);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
     await new Promise((resolve) => server.close(resolve));

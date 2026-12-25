@@ -9,6 +9,7 @@ import {
   mintFirebaseCustomToken,
   parseProjectServiceAccount,
   requireAdminAuth,
+  requireSyncAuth,
   verifyFirebaseIdToken,
 } from "../src/auth.js";
 import {
@@ -249,6 +250,37 @@ test("extractBearerToken and requireAdminAuth enforce strict auth checks", async
       headers: { Authorization: "Bearer super-secret" },
     }),
     { ADMIN_API_KEY: "super-secret" }
+  );
+});
+
+test("requireSyncAuth fails closed, isolates from ADMIN_API_KEY, and accepts valid SYNC_API_KEY", async () => {
+  await assert.rejects(
+    () =>
+      requireSyncAuth(
+        new Request("https://example.com", {
+          headers: { Authorization: "Bearer anything" },
+        }),
+        { ADMIN_API_KEY: "admin-key" }
+      ),
+    (err) => err.status === 503 && err.code === "SYNC_AUTH_NOT_CONFIGURED"
+  );
+
+  await assert.rejects(
+    () =>
+      requireSyncAuth(
+        new Request("https://example.com", {
+          headers: { Authorization: "Bearer admin-key" },
+        }),
+        { ADMIN_API_KEY: "admin-key", SYNC_API_KEY: "sync-key" }
+      ),
+    (err) => err.status === 401 && err.code === "INVALID_SYNC_TOKEN"
+  );
+
+  await requireSyncAuth(
+    new Request("https://example.com", {
+      headers: { Authorization: "Bearer sync-key" },
+    }),
+    { ADMIN_API_KEY: "admin-key", SYNC_API_KEY: "sync-key" }
   );
 });
 
